@@ -416,8 +416,9 @@ class TestPrepareAndFinalize(unittest.TestCase):
 
         self.moe_config.dp_group.all_gather.side_effect = gather
         for enabled, calls in ((False, 2), (True, 1)):
-            with self.subTest(enabled=enabled), patch.object(
-                self.mock_ascend_config, "enable_fused_moe_dp_allgather", enabled
+            with (
+                self.subTest(enabled=enabled),
+                patch.object(self.mock_ascend_config, "enable_fused_moe_dp_allgather", enabled),
             ):
                 self.moe_config.dp_group.all_gather.reset_mock()
                 layer = PrepareAndFinalizeWithAllGather(self.moe_config)
