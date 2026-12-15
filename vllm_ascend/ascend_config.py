@@ -726,6 +726,7 @@ class AscendConfig:
     mlapo_keep_prefill_weights: bool = False
     msmonitor_use_daemon: bool = False
     enable_transpose_kv_cache_by_block: bool = True
+    enable_fused_moe_dp_allgather: bool = False
     weight_nz_mode: int = 1
     fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
 

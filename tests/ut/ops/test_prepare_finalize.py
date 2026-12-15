@@ -14,6 +14,7 @@ from vllm_ascend.ops.fused_moe.prepare_finalize import (
     PrepareAndFinalizeWithAllGather,
     PrepareAndFinalizeWithMC2,
 )
+from vllm_ascend.quantization.quant_type import QuantType
 
 
 class TestPrepareAndFinalize(unittest.TestCase):
@@ -21,6 +22,7 @@ class TestPrepareAndFinalize(unittest.TestCase):
         # Mock FusedMoEConfig
         mock_ascend_config = MagicMock()
         mock_ascend_config.enable_context_parallel = False
+        self.mock_ascend_config = mock_ascend_config
         self.mock_get_config_utils = patch("vllm_ascend.utils.get_ascend_config")
         mock_config_utils = self.mock_get_config_utils.start()
         mock_config_utils.return_value = mock_ascend_config
@@ -383,6 +385,50 @@ class TestPrepareAndFinalize(unittest.TestCase):
                 self.assertEqual(mock_dp_group.reduce_scatter.call_count, 1 if dp_size > 1 else 0)
                 self.assertEqual(mock_pcp_group.all_gather.call_count, 3 if pcp_size > 1 else 0)
                 self.assertEqual(mock_pcp_group.reduce_scatter.call_count, 1 if pcp_size > 1 else 0)
+
+    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
+    def test_fused_dp_gather_preserves_dtype_bits_padding_and_rank_order(self, mock_context):
+        mock_context.return_value.additional_kwargs = {"max_tokens_across_dp": 2}
+        self.moe_config.is_sequence_parallel = False
+        self.moe_config.dp_size = 2
+        self.moe_config.pcp_size = 1
+        # Include noncontiguous inputs, signed zero and distinct NaN payloads.
+        hidden = torch.tensor([[1, 2], [3, 4]], dtype=torch.bfloat16).T[:1]
+        logits = torch.tensor([[-2147483648, 2143289345]], dtype=torch.int32).view(torch.float32)
+        local_hidden = torch.nn.functional.pad(hidden, (0, 0, 0, 1))
+        local_logits = torch.nn.functional.pad(logits, (0, 0, 0, 1))
+        other_hidden = torch.tensor([[11, 12], [13, 14]], dtype=torch.bfloat16)
+        other_logits = torch.tensor([[2143289346, 1], [2, 3]], dtype=torch.int32).view(torch.float32)
+        expected_hidden = torch.cat((local_hidden, other_hidden))
+        expected_logits = torch.cat((local_logits, other_logits))
+
+        def pack(h, r):
+            return torch.cat((h.view(-1).view(torch.int32), r.view(-1).view(torch.int32)))
+
+        def gather(send, dim):
+            self.assertEqual(dim, 0)
+            if send.dtype == torch.int32:
+                self.assertTrue(torch.equal(send, pack(local_hidden, local_logits)))
+                return torch.cat((send, pack(other_hidden, other_logits)))
+            if send.dtype == torch.bfloat16:
+                return torch.cat((send, other_hidden))
+            return torch.cat((send, other_logits))
+
+        self.moe_config.dp_group.all_gather.side_effect = gather
+        for enabled, calls in ((False, 2), (True, 1)):
+            with self.subTest(enabled=enabled), patch.object(
+                self.mock_ascend_config, "enable_fused_moe_dp_allgather", enabled
+            ):
+                self.moe_config.dp_group.all_gather.reset_mock()
+                layer = PrepareAndFinalizeWithAllGather(self.moe_config)
+                result = layer.prepare(hidden, logits, quant_type=QuantType.W4A4MXFP)
+                self.assertEqual(self.moe_config.dp_group.all_gather.call_count, calls)
+                self.assertTrue(result.hidden_states.is_contiguous())
+                self.assertTrue(result.router_logits.is_contiguous())
+                self.assertEqual(result.hidden_states.dtype, torch.bfloat16)
+                self.assertEqual(result.router_logits.dtype, torch.float32)
+                self.assertTrue(torch.equal(result.hidden_states.view(torch.int16), expected_hidden.view(torch.int16)))
+                self.assertTrue(torch.equal(result.router_logits.view(torch.int32), expected_logits.view(torch.int32)))
 
 
 class TestSequenceParallelPCP(unittest.TestCase):

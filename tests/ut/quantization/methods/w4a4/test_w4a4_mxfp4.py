@@ -320,11 +320,53 @@ class TestAscendW4A4MXFP4MoEMethod(TestBase):
         mlp_compute_input.group_list = torch.tensor([4], dtype=torch.int64)
         mlp_compute_input.group_list_type = 0
 
-        self.scheme.apply_gmm1(mlp_compute_input)
+        with patch.object(self.scheme, "_quant_hidden_states", return_value=mock_npu.npu_dynamic_mx_quant.return_value):
+            self.scheme.apply_gmm1(mlp_compute_input)
 
         kwargs = mock_npu.npu_grouped_matmul.call_args.kwargs
         self.assertEqual(kwargs["x_dtype"], mock_npu.float4_e2m1fn_x2)
         self.assertEqual(kwargs["weight_dtype"], mock_npu.float4_e2m1fn_x2)
+
+    @patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.torch_npu")
+    def test_fused_gmm1_preserves_group_list_representation(self, mock_npu):
+        counts = torch.tensor([0, 2, 0, 1, 0, 0, 1, 0], dtype=torch.int64)
+        prefix = counts.cumsum(0)
+        sparse = torch.tensor([[1, 2], [3, 1], [6, 1]], dtype=torch.int64)
+        output = torch.empty(4, self.intermediate_size // 2, dtype=torch.uint8)
+        output_scale = torch.empty(4, self.intermediate_size // 64, 2, dtype=torch.uint8)
+        mock_npu.npu_grouped_matmul_swiglu_quant_v2.return_value = output, output_scale
+        for group_list_type, group_list in ((0, prefix), (1, counts), (2, sparse)):
+            with self.subTest(group_list_type=group_list_type):
+                hidden_states = torch.empty(4, self.hidden_size // 2, dtype=torch.uint8)
+                dynamic_scale = torch.empty(4, self.hidden_size // 64, 2, dtype=torch.uint8)
+                mlp_compute_input = MagicMock(
+                    hidden_states=hidden_states,
+                    dynamic_scale=dynamic_scale,
+                    layer=MagicMock(),
+                    group_list=group_list,
+                    group_list_type=group_list_type,
+                )
+                with (
+                    patch.object(self.scheme, "_quant_hidden_states", return_value=(hidden_states, dynamic_scale)),
+                    patch("vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.dispose_tensor"),
+                    patch(
+                        "vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4.cumsum_group_list",
+                        return_value=prefix,
+                    ) as convert,
+                ):
+                    actual_output, actual_scale = self.scheme.apply_gmm1_act_quant(mlp_compute_input)
+
+                kwargs = mock_npu.npu_grouped_matmul_swiglu_quant_v2.call_args.kwargs
+                if group_list_type in (0, 1):
+                    self.assertIs(kwargs["group_list"], group_list)
+                    self.assertEqual(kwargs["group_list_type"], group_list_type)
+                    convert.assert_not_called()
+                else:
+                    self.assertIs(kwargs["group_list"], prefix)
+                    self.assertEqual(kwargs["group_list_type"], 0)
+                    convert.assert_called_once_with(group_list, group_list_type, 0)
+                self.assertIs(actual_output, output)
+                self.assertIs(actual_scale, output_scale)
 
     def _run_gmm1_releases_requantized_input_before_operator(self, fused):
         raw_hidden_states = torch.randn(4, self.hidden_size, dtype=torch.bfloat16)

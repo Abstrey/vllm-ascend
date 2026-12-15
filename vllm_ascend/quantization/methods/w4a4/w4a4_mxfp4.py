@@ -393,10 +393,18 @@ class AscendW4A4MXFP4DynamicFusedMoEMethod(AscendMoEScheme):
             dispose_tensor(input_hidden_states)
         layer = mlp_compute_input.layer
         assert layer is not None
+        # AllGather already supplies per-expert counts. The fused operator
+        # accepts counts directly, avoiding a prefix-sum launch on every layer.
+        group_list = mlp_compute_input.group_list
+        group_list_type = mlp_compute_input.group_list_type
+        if group_list_type not in (0, 1):
+            group_list = cumsum_group_list(group_list, group_list_type, 0)
+            group_list_type = 0
         out, out_scale = torch_npu.npu_grouped_matmul_swiglu_quant_v2(
             x=hidden_states,
             weight=[layer.w13_weight],
-            group_list=cumsum_group_list(mlp_compute_input.group_list, mlp_compute_input.group_list_type, 0),
+            group_list=group_list,
+            group_list_type=group_list_type,
             weight_scale=[layer.w13_weight_scale],
             x_scale=pertoken_scale,
             dequant_mode=2,
