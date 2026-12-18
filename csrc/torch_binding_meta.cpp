@@ -1649,7 +1649,7 @@ void npu_fused_quant_lightning_indexer_manage_meta(
 
 // hisparse_resolve_residency: fully in-place (all outputs are caller-owned
 // buffers annotated (a!) in the schema and the op returns nothing), so there
-// are no shapes or dtypes to infer and the meta kernel is a no-op.
+// are no shapes or dtypes to infer.
 void hisparse_resolve_residency_meta(
     const at::Tensor&, const at::Tensor&, const std::optional<at::Tensor>&,
     const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
@@ -1657,7 +1657,20 @@ void hisparse_resolve_residency_meta(
     const at::Tensor&, const at::Tensor&, const std::optional<at::Tensor>&,
     const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
     const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
-    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) {}
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+    bool emit_overlap_plan, bool resident_only) {
+    TORCH_CHECK(!(emit_overlap_plan && resident_only), "HiSparse resident_only cannot emit an overlap plan");
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_fused_sparse_attention_overlap_c8_meta(
+    const at::Tensor &query, const at::Tensor &, const at::Tensor &, const at::Tensor &,
+    const at::Tensor &, const at::Tensor &, const at::Tensor &, double)
+{
+    TORCH_CHECK(query.dim() == 3 && query.sym_size(2) == 576, "HiSparse C8 overlap requires TND Q512+64");
+    auto output = at::empty_symint({query.sym_size(0), query.sym_size(1), 512}, query.options());
+    return {output, at::empty({0}, query.options().dtype(at::kFloat)),
+                    at::empty({0}, query.options().dtype(at::kFloat))};
+}
 
 void npu_indexer_region_score_ids_out_meta(
     const at::Tensor &query, const at::Tensor &weights, const at::Tensor &keySummary,
@@ -1827,6 +1840,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     // hisparse_resolve_residency mutates caller-owned buffers and returns no
     // values, so the meta registration is a no-op.
     ops.impl("hisparse_resolve_residency", &vllm_ascend::meta::hisparse_resolve_residency_meta);
+    ops.impl("npu_fused_sparse_attention_overlap.c8", &vllm_ascend::meta::npu_fused_sparse_attention_overlap_c8_meta);
     // indexer_region_score
     ops.impl("npu_indexer_region_score.ids_out", &vllm_ascend::meta::npu_indexer_region_score_ids_out_meta);
 }

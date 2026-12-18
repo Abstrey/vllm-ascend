@@ -18,10 +18,15 @@ constexpr size_t kResidentInput = 5;
 constexpr size_t kValidRowsInput = 6;
 constexpr size_t kTagsOutput = 0;
 constexpr size_t kLruOutput = 1;
+constexpr size_t kPhysicalOutput = 2;
+constexpr size_t kResolvedOutput = 3;
+constexpr size_t kErrorsOutput = 4;
 constexpr size_t kAttentionOutput = 5;
+constexpr size_t kCountsOutput = 6;
 constexpr size_t kSwapHostOutput = 7;
 constexpr size_t kSwapDeviceOutput = 8;
 constexpr size_t kSwapCountsOutput = 9;
+constexpr size_t kMissMaskOutput = 10;
 
 constexpr size_t kHostRowsAttr = 0;
 constexpr size_t kHotBlockSizeAttr = 1;
@@ -38,6 +43,8 @@ constexpr size_t kHotTableStrideAttr = 11;
 constexpr size_t kAttentionStrideAttr = 12;
 constexpr size_t kCountsStrideAttr = 13;
 constexpr size_t kByteMissMaskAttr = 14;
+constexpr size_t kEmitOverlapPlanAttr = 15;
+constexpr size_t kResidentOnlyAttr = 16;
 
 ge::graphStatus TileResolve(gert::TilingContext* context,
                             HisparseResolveResidencyTilingData& tiling) {
@@ -81,8 +88,11 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     const auto* attentionBlockStride = attrs->GetInt(kAttentionBlockStrideAttr);
     const auto* unionRows = attrs->GetInt(kMaxUnionRowsAttr);
     const auto* attentionCapacity = attrs->GetInt(kAttentionCapacityAttr);
+    const auto* residentNullBlock = attrs->GetInt(kResidentNullBlockAttr);
+    const auto* residentOnlyAttr = attrs->GetAttrPointer<bool>(kResidentOnlyAttr);
+    const bool residentOnly = residentOnlyAttr != nullptr && *residentOnlyAttr;
     OP_CHECK_IF(hostRows == nullptr || hotBlockSize == nullptr || attentionBlockStride == nullptr ||
-                    unionRows == nullptr || attentionCapacity == nullptr,
+                    unionRows == nullptr || attentionCapacity == nullptr || residentNullBlock == nullptr,
                 OP_LOGE(context->GetNodeName(), "required attributes are missing."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(*unionRows <= 0 || *unionRows > hot,
@@ -107,13 +117,18 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     const auto socVersion = ascendcPlatform.GetSocVersion();
     const bool arch22 = socVersion == platform_ascendc::SocVersion::ASCEND910B ||
                         socVersion == platform_ascendc::SocVersion::ASCEND910_93;
+    OP_CHECK_IF(residentOnly && arch22,
+                OP_LOGE(context->GetNodeName(), "resident_only is only supported on A5."),
+                return ge::GRAPH_FAILED);
     const uint64_t ubBudget = arch22 ? resolver_arch22_ub_budget(platformUbBytes)
                                      : resolver_simt_ub_budget(platformUbBytes);
     OP_CHECK_IF(ubBudget == 0,
                 OP_LOGE(context->GetNodeName(), "platform UB does not cover the resolver reserve."),
                 return ge::GRAPH_FAILED);
-    OP_CHECK_IF(arch22 ? resolver_arch22_scratch_bytes(hot, *unionRows + 1) > ubBudget
-                       : resolver_scratch_bytes(hot, *unionRows + 1) > ubBudget,
+    const uint64_t minimumUb = residentOnly ? kResidentOnlyUbBytes :
+        (arch22 ? resolver_arch22_scratch_bytes(hot, *unionRows + 1)
+                : resolver_scratch_bytes(hot, *unionRows + 1));
+    OP_CHECK_IF(minimumUb > ubBudget,
                 OP_LOGE(context->GetNodeName(),
                         "HiSparse scratch requirement exceeds the platform UB budget; "
                         "lower device_buffer_size or speculative tokens."),
@@ -152,10 +167,35 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     const auto* attentionStride = attrs->GetInt(kAttentionStrideAttr);
     const auto* countsStride = attrs->GetInt(kCountsStrideAttr);
     const auto* byteMissMask = attrs->GetInt(kByteMissMaskAttr);
+    const auto* emitOverlapPlan = attrs->GetInt(kEmitOverlapPlanAttr);
     OP_CHECK_IF(logicalStride == nullptr || hotTableStride == nullptr || attentionStride == nullptr ||
-                    countsStride == nullptr || byteMissMask == nullptr,
+                    countsStride == nullptr || byteMissMask == nullptr || emitOverlapPlan == nullptr,
                 OP_LOGE(context->GetNodeName(), "required attributes are missing."),
                 return ge::GRAPH_FAILED);
+    OP_CHECK_IF(residentOnly && (*emitOverlapPlan || topk != kResidentOnlyTopK || hot != kResidentOnlyHotSlots ||
+                    *hotBlockSize != kResidentOnlyBlockSize || *sourceBlockSize != kResidentOnlyBlockSize ||
+                    *residentBlockSize != kResidentOnlyBlockSize || *residentNullBlock != 0 ||
+                    *attentionCapacity <= 0 || *attentionBlockStride > INT32_MAX || *logicalStride < topk),
+                OP_LOGE(context->GetNodeName(), "invalid resident_only geometry or overlap plan."),
+                return ge::GRAPH_FAILED);
+    // The overlap compaction reuses the union scratch for two TopK rows.
+    OP_CHECK_IF(*emitOverlapPlan && (arch22 || *attentionCapacity <= 0 || topk > *unionRows),
+                OP_LOGE(context->GetNodeName(), "overlap requires A5 compact attention and union capacity >= TopK."),
+                return ge::GRAPH_FAILED);
+    int64_t overlapPlanMode = 0;
+    if (*emitOverlapPlan) {
+        const auto* resolved = context->GetOutputShape(kResolvedOutput);
+        OP_CHECK_IF(resolved == nullptr || resolved->GetOriginShape().GetDimNum() != 2 ||
+                        resolved->GetOriginShape().GetDim(0) != rows,
+                    OP_LOGE(context->GetNodeName(), "overlap plan must have one output row per TopK row."),
+                    return ge::GRAPH_FAILED);
+        const int64_t width = resolved->GetOriginShape().GetDim(1);
+        const bool bitmap = is_overlap_bitmap_width(topk, width);
+        OP_CHECK_IF(width != topk && !bitmap,
+                    OP_LOGE(context->GetNodeName(), "invalid TopK or bitmap plan row width."),
+                    return ge::GRAPH_FAILED);
+        overlapPlanMode = bitmap ? kOverlapBitmapMode : 1;
+    }
     OP_CHECK_IF(*logicalStride <= 0 || *hotTableStride <= 0 ||
                     *attentionStride < topk || *countsStride <= 0,
                 OP_LOGE(context->GetNodeName(), "invalid input or output strides."),
@@ -184,16 +224,55 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
                 OP_LOGE(context->GetNodeName(), "all compact swap outputs are required together."),
                 return ge::GRAPH_FAILED);
 
+    if (residentOnly) {
+        const auto* requests = context->GetOptionalInputShape(kRequestsInput);
+        const auto* validRows = context->GetOptionalInputShape(kValidRowsInput);
+        const auto isTable = [](const gert::StorageShape* t) {
+            return t != nullptr && t->GetOriginShape().GetDim(0) > 0 &&
+                   t->GetOriginShape().GetDim(0) <= INT32_MAX && t->GetOriginShape().GetDim(1) > 0 &&
+                   t->GetOriginShape().GetDim(1) <= INT32_MAX;
+        };
+        const auto isMatrix = [rows](const gert::StorageShape* t, int64_t cols) {
+            return t != nullptr && t->GetOriginShape().GetDimNum() == 2 &&
+                   t->GetOriginShape().GetDim(0) == rows && t->GetOriginShape().GetDim(1) == cols;
+        };
+        const auto isVector = [rows](const gert::StorageShape* t) {
+            return t != nullptr && t->GetOriginShape().GetDimNum() == 1 &&
+                   t->GetOriginShape().GetDim(0) == rows;
+        };
+        const auto* count = context->GetOutputShape(kCountsOutput);
+        const auto* mask = context->GetOutputShape(kMissMaskOutput);
+        const auto* maskDesc = context->GetOutputDesc(kMissMaskOutput);
+        OP_CHECK_IF(!isVector(requests) || validRows == nullptr || validRows->GetOriginShape().GetShapeSize() != 1 ||
+                        !isTable(source) || !isTable(resident) ||
+                        tagShape.GetDim(0) <= 0 || tagShape.GetDim(0) > INT32_MAX ||
+                        (states != nullptr && (states->GetOriginShape().GetDim(0) <= 0 ||
+                                               states->GetOriginShape().GetDim(0) > INT32_MAX)),
+                    OP_LOGE(context->GetNodeName(), "invalid resident_only request, state or page tables."),
+                    return ge::GRAPH_FAILED);
+        OP_CHECK_IF(!isMatrix(context->GetOutputShape(kPhysicalOutput), topk) ||
+                        !isMatrix(context->GetOutputShape(kResolvedOutput), topk) ||
+                        !isMatrix(context->GetOutputShape(kErrorsOutput), 8) || !isMatrix(attention, topk) ||
+                        (count != nullptr && count->GetOriginShape().GetDimNum() != 0 &&
+                            !isVector(count) && !isMatrix(count, 1)) ||
+                        (hasSwapCounts && !isVector(swapCounts)) ||
+                        (mask != nullptr && mask->GetOriginShape().GetDimNum() != 0 &&
+                            (!isMatrix(mask, topk) || maskDesc == nullptr ||
+                             *byteMissMask != (maskDesc->GetDataType() != ge::DT_INT32))),
+                    OP_LOGE(context->GetNodeName(), "invalid resident_only output geometry."),
+                    return ge::GRAPH_FAILED);
+    }
+
     auto* rawTiling = context->GetRawTilingData();
     auto* workspace = context->GetWorkspaceSizes(1);
     OP_CHECK_IF(rawTiling == nullptr || workspace == nullptr || rawTiling->GetCapacity() < tiling.GetDataSize(),
                 OP_LOGE(context->GetNodeName(), "failed to query tiling or workspace."),
                 return ge::GRAPH_FAILED);
 
-    const uint64_t hashSize = arch22 ? resolver_arch22_hash_capacity(hot, *unionRows, ubBudget)
-                                     : resolver_hash_capacity(hot, *unionRows, ubBudget);
-    const uint32_t ubBytes = static_cast<uint32_t>(arch22 ? resolver_arch22_scratch_bytes(hot, hashSize)
-                                                          : resolver_scratch_bytes(hot, hashSize));
+    const uint64_t hashSize = residentOnly ? 0 : (arch22 ? resolver_arch22_hash_capacity(hot, *unionRows, ubBudget)
+                                                        : resolver_hash_capacity(hot, *unionRows, ubBudget));
+    const uint32_t ubBytes = static_cast<uint32_t>(residentOnly ? kResidentOnlyUbBytes :
+        (arch22 ? resolver_arch22_scratch_bytes(hot, hashSize) : resolver_scratch_bytes(hot, hashSize)));
     if (!arch22) {
         // Only the SIMT kernel declares dynamic local memory; the arch22
         // kernel allocates its scratch through TPipe instead.
@@ -218,7 +297,7 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     tiling.set_hotBlockSize(*hotBlockSize);
     tiling.set_sourceBlockSize(*sourceBlockSize);
     tiling.set_residentBlockSize(*residentBlockSize);
-    tiling.set_residentNullBlock(*attrs->GetInt(kResidentNullBlockAttr));
+    tiling.set_residentNullBlock(*residentNullBlock);
     tiling.set_attentionBlockStride(*attentionBlockStride);
     tiling.set_maxUnionRows(*unionRows);
     tiling.set_attentionCapacity(*attentionCapacity);
@@ -229,6 +308,8 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     tiling.set_attentionStride(*attentionStride);
     tiling.set_countsStride(*countsStride);
     tiling.set_byteMissMask(*byteMissMask);
+    tiling.set_emitOverlapPlan(overlapPlanMode);
+    tiling.set_residentOnly(residentOnly);
 
     tiling.SaveToBuffer(rawTiling->GetData(), rawTiling->GetCapacity());
     rawTiling->SetDataSize(tiling.GetDataSize());

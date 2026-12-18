@@ -6,6 +6,7 @@
 
 #include "kernel_operator.h"
 #include "simt_api/asc_simt.h"
+#include "utils/debug/asc_assert.h"
 #include <cstdint>
 #include "resolver_scratch.h"
 
@@ -18,6 +19,8 @@ static_assert(kError < 64, "Prefix/error scratch exceeds reservation");
 constexpr int kHit = int(0x80000000U);
 constexpr int kMiss = 0x40000000;
 constexpr int kSlotMask = 0xFFFF;
+using vllm_ascend::hisparse::kOverlapBitmapRowsPerBit;
+using vllm_ascend::hisparse::kOverlapBitmapSuffix;
 
 __simt_callee__ inline int minimum(int a, int b) { return a < b ? a : b; }
 __simt_callee__ inline int maximum(int a, int b) { return a > b ? a : b; }
@@ -89,16 +92,70 @@ __simt_callee__ inline int lookup(__ubuf__ int* keys, int key, int size) {
 }
 
 template<bool kQualified>
-__simt_callee__ inline int attention_row(__ubuf__ uint64_t* d, int id) {
+__simt_callee__ inline int attention_row(__ubuf__ uint64_t* d, int id, bool check_capacity = true) {
     // Widen before multiplying: a later int64 addition cannot fix overflow.
     const int block = kQualified ? 128 : int(d[48]);
     const int64_t mapped = id >= 0 ? int64_t(id / block) * int(d[51]) + id % block : -1;
-    return mapped >= 0 && mapped < int64_t(d[55]) ? int(mapped) : -1;
+    return mapped >= 0 && mapped <= INT32_MAX &&
+        (!check_capacity || mapped < int64_t(d[55])) ? int(mapped) : -1;
 }
 
-// Only the optional Attention output is compacted. Refill still consumes the
-// original virtual-page row IDs and the unchanged request-union swap plan.
-template<bool kQualified>
+// Illegal maps fail before Attention, while legal cold pages keep the ordinary
+// refill path. Clear invocation outputs only; never mutate cache/lifecycle state.
+__simt_callee__ inline void fail_mapping_rows(
+    __ubuf__ uint64_t* d, int first, int end, int topk, int resolved_stride) {
+    const int tid = threadIdx.x;
+    auto output = (__gm__ int32_t*)d[8];
+    auto attention = (__gm__ int32_t*)d[9];
+    auto resolved = (__gm__ int32_t*)d[10];
+    auto counts = (__gm__ int32_t*)d[11];
+    auto swaps = (__gm__ int32_t*)d[14];
+    auto errors = (__gm__ int32_t*)d[17];
+    for (int row = first; row < end; ++row) {
+        for (int i = tid; i < topk; i += kThreads) {
+            output[int64_t(row) * topk + i] = -1;
+            if (attention) attention[int64_t(row) * d[50] + i] = -1;
+            if (resolved) resolved[int64_t(row) * resolved_stride + i] = -1;
+            store_miss(d, int64_t(row) * topk + i, 0);
+        }
+        if (tid == 0) {
+            if (counts) counts[int64_t(row) * d[52]] = 0;
+            if (swaps) swaps[row] = 0;
+        }
+    }
+    if (tid < 8 && errors) errors[int64_t(first) * 8 + tid] = 0;
+    asc_syncthreads();
+    if (tid == 0) {
+        if (errors) errors[int64_t(first) * 8] = -1;
+        __trap();
+    }
+}
+
+__simt_callee__ inline void clear_overlap_bitmap(
+    __gm__ int32_t* plan, int row, int topk, int stride) {
+    const int tid = threadIdx.x;
+    if (tid < stride - topk) plan[int64_t(row) * stride + topk + tid] = 0;
+}
+
+__simt_callee__ inline void publish_overlap_bitmap(__gm__ int32_t* plan, int topk) {
+    const int tid = threadIdx.x;
+    // One lane examines one 32-position group. Both warps then publish
+    // their own word without atomics or scratch. Signed duplicates also
+    // read Host, so only the -1 device sentinel leaves a group unmarked.
+    if (tid < 64) {
+        const int start = tid * kOverlapBitmapRowsPerBit;
+        const int end = minimum(start + kOverlapBitmapRowsPerBit, topk);
+        bool reads_host = false;
+        for (int i = start; i < end && !reads_host; ++i) reads_host = plan[i] != -1;
+        const uint32_t word = asc_ballot(int(reads_host));
+        if ((tid & 31) == 0) plan[topk + (tid >> 5)] = static_cast<int32_t>(word);
+    }
+    if (tid < kOverlapBitmapSuffix - 2) plan[topk + 2 + tid] = 0;
+}
+
+// Compact the optional attention output. Fused refill must move its signed
+// Host references in lockstep with the physical attention rows.
+template<bool kQualified, bool kOverlap = false>
 __simt_callee__ inline void compact_attention(
     __ubuf__ uint64_t* d, __ubuf__ int* scratch, int row, bool already_mapped = false) {
     const int tid = threadIdx.x;
@@ -106,11 +163,14 @@ __simt_callee__ inline void compact_attention(
     const int tiles = (topk + 31) / 32;
     auto physical = (__gm__ int32_t*)d[8];
     auto attention = (__gm__ int32_t*)d[9];
+    auto plan = (__gm__ int32_t*)d[10];
     auto counts = (__gm__ int32_t*)d[11];
     const int64_t source_row = int64_t(row) * topk;
     const int64_t target_row = int64_t(row) * d[50];
+    const int64_t plan_row = int64_t(row) * d[57];
     __ubuf__ int* values = scratch;
-    auto masks = (__ubuf__ uint32_t*)(values + topk);
+    __ubuf__ int* refills = values + topk;
+    auto masks = (__ubuf__ uint32_t*)(refills + (kOverlap ? topk : 0));
     __ubuf__ int* offsets = (__ubuf__ int*)(masks + tiles);
     __ubuf__ int* sums = offsets + tiles;
     // The old hash/LRU allocation covers topk + two warp tables + prefix sums.
@@ -120,6 +180,9 @@ __simt_callee__ inline void compact_attention(
         const int value = col < topk ? (already_mapped ? attention[target_row + col] :
             attention_row<kQualified>(d, physical[source_row + col])) : -1;
         if (col < topk) values[col] = value;
+        if constexpr (kOverlap) {
+            if (col < topk) refills[col] = plan[plan_row + col];
+        }
         const uint32_t mask = asc_ballot(int(value >= 0));
         if ((tid & 31) == 0 && col < topk) masks[col >> 5] = mask;
     }
@@ -145,14 +208,110 @@ __simt_callee__ inline void compact_attention(
             const uint32_t bit = uint32_t(1) << (col & 31);
             const int destination = offsets[col >> 5] + __popc(masks[col >> 5] & (bit - 1));
             attention[target_row + destination] = value;
+            if constexpr (kOverlap) plan[plan_row + destination] = refills[col];
         }
     }
-    for (int col = total + tid; col < topk; col += kThreads) attention[target_row + col] = -1;
+    for (int col = total + tid; col < topk; col += kThreads) {
+        attention[target_row + col] = -1;
+        if constexpr (kOverlap) plan[plan_row + col] = -1;
+    }
     if (tid == 0 && counts) counts[int64_t(row) * d[52]] = total;
     asc_syncthreads();
 }
 
-template<bool kQualified>
+// Opt-in A5 path: each AIV resolves its own live query row, never touching the
+// request union, refill payloads or cache state. Re-read tables on every replay.
+__simt_vf__ __launch_bounds__(kThreads) inline void resolve_resident_only_vf(
+    __ubuf__ uint64_t* d, __ubuf__ int* scratch, int row) {
+    using vllm_ascend::hisparse::kResidentOnlyBlockSize;
+    using vllm_ascend::hisparse::kResidentOnlyTopK;
+    constexpr int kMaxPage = INT32_MAX / kResidentOnlyBlockSize;
+    constexpr int kNeedsCompact = 1;
+    constexpr int kBadMapping = 2;
+    const int tid = threadIdx.x;
+    auto logical = (__gm__ int32_t*)d[0];
+    auto requests = (__gm__ int32_t*)d[1];
+    auto states = (__gm__ int32_t*)d[2];
+    auto source = (__gm__ int32_t*)d[3];
+    auto resident = (__gm__ int32_t*)d[4];
+    auto output = (__gm__ int32_t*)d[8];
+    auto attention = (__gm__ int32_t*)d[9];
+    auto resolved = (__gm__ int32_t*)d[10];
+    auto counts = (__gm__ int32_t*)d[11];
+    auto swaps = (__gm__ int32_t*)d[14];
+    auto errors = (__gm__ int32_t*)d[17] + int64_t(row) * 8;
+    const bool live = row < ((__gm__ int32_t*)d[18])[0];
+    const int request = live ? requests[row] : -1;
+    const int state = !states ? request :
+        ((request >= 0 && request < int(d[37])) ? states[request] : -1);
+    const bool active = state >= 0 && state < int(d[38]);
+    const bool hasSource = active && request >= 0 && request < int(d[39]);
+    const bool hasResident = active && state < int(d[43]);
+    const int64_t outBase = int64_t(row) * kResidentOnlyTopK;
+    const int64_t attentionBase = int64_t(row) * d[50];
+    bool needsCompact = false;
+    bool badMapping = false;
+    for (int i = tid; i < kResidentOnlyTopK; i += kThreads) {
+        const int token = active ? logical[int64_t(row) * d[36] + i] : -1;
+        const int col = token >= 0 ? token / kResidentOnlyBlockSize : -1;
+        const int offset = token % kResidentOnlyBlockSize;
+        const int hostPage = hasSource && col >= 0 && col < int(d[40]) ?
+            source[int64_t(request) * d[41] + col] : 0;
+        const int page = hasResident && col >= 0 && col < int(d[44]) ?
+            resident[int64_t(state) * d[45] + col] : 0;
+        // Check the positive Source page before converting an invalid row to -1.
+        // Widen the full multiply/add so INT32_MAX is a valid inclusive bound.
+        const int64_t hostRow = int64_t(hostPage) * kResidentOnlyBlockSize + offset;
+        const bool badSource = hostPage > 0 &&
+            (hostPage > kMaxPage || hostRow > INT32_MAX || hostRow >= int64_t(d[35]));
+        int host = hostPage > 0 && !badSource ? int(hostRow) : -1;
+        // Page 0 is still the real Resident null sentinel. Source distinguishes
+        // a selected cold page from padding; a Resident-only row can lack Source.
+        const int device = page > 0 && page <= kMaxPage ? page * kResidentOnlyBlockSize + offset : -1;
+        const int mapped = attention_row<true>(d, device);
+        badMapping |= badSource || ((hostPage > 0 || page > 0) && mapped < 0);
+        needsCompact |= mapped < 0;
+        output[outBase + i] = device;
+        attention[attentionBase + i] = mapped;
+        resolved[outBase + i] = host;
+        store_miss(d, outBase + i, 0);
+    }
+    if (tid < 8) errors[tid] = 0;
+    if (tid == 0 && swaps) swaps[row] = 0;
+    if (!active) {
+        if (tid == 0 && counts) counts[int64_t(row) * d[52]] = 0;
+        return;
+    }
+    const int lane = tid & 31;
+    const bool warpBad = asc_ballot(int(badMapping)) != 0;
+    const bool warpCompact = asc_ballot(int(needsCompact)) != 0;
+    if (lane == 0) scratch[tid >> 5] = (warpBad ? kBadMapping : 0) | (warpCompact ? kNeedsCompact : 0);
+    asc_syncthreads();
+    const int flags = lane < kWarps ? scratch[lane] : 0;
+    if (asc_ballot(int((flags & kBadMapping) != 0))) {
+        for (int i = tid; i < kResidentOnlyTopK; i += kThreads) {
+            output[outBase + i] = -1;
+            attention[attentionBase + i] = -1;
+            resolved[outBase + i] = -1;
+        }
+        asc_syncthreads();
+        if (tid == 0) {
+            errors[0] = -1;
+            if (counts) counts[int64_t(row) * d[52]] = 0;
+            __trap();
+        }
+        return;
+    }
+    if (asc_ballot(int((flags & kNeedsCompact) != 0))) {
+        // Every lane must finish reading flags before compaction reuses scratch.
+        asc_syncthreads();
+        compact_attention<true>(d, scratch, row, true);
+    } else if (tid == 0 && counts) {
+        counts[int64_t(row) * d[52]] = kResidentOnlyTopK;
+    }
+}
+
+template<bool kQualified, bool kOverlap>
 __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     __ubuf__ uint64_t* d, __ubuf__ int* scratch, int first) {
     const int tid = threadIdx.x;
@@ -179,6 +338,7 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     const int hot = kQualified ? 10240 : int(d[34]);
     const int hash_size = kQualified ? 16384 : int(d[54]);
     const bool compact = d[55] != 0;
+    const int resolved_stride = kOverlap ? int(d[57]) : topk;
     const int valid_rows = num_valid_rows ? minimum(rows, maximum(0, num_valid_rows[0])) : rows;
     if (first >= valid_rows) {
         if (tid < 8 && errors) errors[first * 8 + tid] = 0;
@@ -186,13 +346,14 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
             const int64_t index = int64_t(first) * topk + i;
             output[index] = -1;
             if (attention) attention[int64_t(first) * d[50] + i] = -1;
-            if (resolved) resolved[index] = -1;
+            if (resolved) resolved[int64_t(first) * resolved_stride + i] = -1;
             store_miss(d, index, 0);
         }
         if (tid == 0) {
             if (counts) counts[int64_t(first) * d[52]] = 0;
             if (swap_counts) swap_counts[first] = 0;
         }
+        if constexpr (kOverlap) clear_overlap_bitmap(resolved, first, topk, resolved_stride);
         return;
     }
     int request = requests ? requests[first] : first;
@@ -221,30 +382,43 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
             // Each warp reads the same flags, so the branch is uniform
             // without publishing a second reduction through shared memory.
             const bool all_resident = asc_ballot(int(lane < kWarps && scratch[lane] != 0)) == 0;
-            if (compact && tid == 0) scratch[kError] = 0;
+            if (tid == 0) scratch[kError] = 0;
             // Every lane must finish reading the proof before fallback code
             // can repurpose this AIV's scratch for hash keys.
             asc_syncthreads();
             if (all_resident) {
                 int valid_count = 0;
                 bool attention_invalid = false;
+                bool mapping_invalid = false;
                 for (int i = tid; i < topk; i += kThreads) {
                     const int token = logical[int64_t(first) * d[36] + i];
                     const int col = token >= 0 ? token / 128 : -1;
                     const int host_page = token >= 0 && col < int(d[40]) ? source[int64_t(request) * d[41] + col] : 0;
-                    int host = token >= 0 && host_page > 0 ? host_page * 128 + token % 128 : -1;
+                    const int64_t host_row = int64_t(host_page) * 128 + token % 128;
+                    const bool bad_source = host_page > 0 &&
+                        (host_row > INT32_MAX || host_row >= int64_t(d[35]));
+                    int host = token >= 0 && host_page > 0 && !bad_source ? int(host_row) : -1;
                     const int page = token >= 0 && col < int(d[44]) ? resident[int64_t(state) * d[45] + col] : int(d[47]);
-                    const int device = token >= 0 && page >= 0 && page != int(d[47]) ? page * 128 + token % 128 : -1;
+                    const int64_t device_row = int64_t(page) * 128 + token % 128;
+                    const bool bad_device = page >= 0 && page != int(d[47]) && device_row > INT32_MAX;
+                    const int device = token >= 0 && page >= 0 && page != int(d[47]) && !bad_device ? int(device_row) : -1;
                     if (host < 0 || int64_t(host) >= int64_t(d[35])) host = -1;
+                    mapping_invalid |= bad_source || bad_device ||
+                        (device >= 0 && attention_row<kQualified>(d, device, false) < 0);
                     const int64_t index = int64_t(first) * topk + i;
                     output[index] = device;
-                    const int mapped = compact ? attention_row<kQualified>(d, device) :
-                        (device >= 0 ? device / 128 * int(d[51]) + device % 128 : -1);
+                    const int mapped = attention_row<kQualified>(d, device, compact);
                     attention[int64_t(first) * d[50] + i] = mapped;
                     attention_invalid |= mapped < 0;
-                    if (resolved) resolved[index] = host;
+                    if (resolved) resolved[int64_t(first) * resolved_stride + i] = kOverlap ? -1 : host;
                     store_miss(d, index, 0);
                     valid_count += device >= 0 || host >= 0;
+                }
+                if (mapping_invalid) asc_atomic_or(scratch + kError, 2);
+                asc_syncthreads();
+                if (scratch[kError] & 2) {
+                    fail_mapping_rows(d, first, first + 1, topk, resolved_stride);
+                    return;
                 }
                 if (compact) {
                     if (attention_invalid) asc_atomic_or(scratch + kError, 1);
@@ -260,6 +434,7 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                     if (tid == 0) counts[int64_t(first) * d[52]] = scratch[kTotal];
                 }
                 if (tid == 0 && swap_counts) swap_counts[first] = 0;
+                if constexpr (kOverlap) clear_overlap_bitmap(resolved, first, topk, resolved_stride);
                 // Nonleader error rows were untouched by the original path.
                 if (errors && (first == 0 || requests[first - 1] != request) && tid < 8) errors[first * 8 + tid] = 0;
                 return;
@@ -281,6 +456,7 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     int cold_references = 0;
     for (int row = first; row < end; ++row) {
         int valid_count = 0;
+        bool mapping_invalid = false;
         for (int i = tid; i < topk; i += kThreads) {
             int token = logical[int64_t(row) * d[36] + i];
             int host = token, device = -1;
@@ -288,19 +464,26 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                 int col = token >= 0 ? token / int(d[42]) : -1;
                 bool valid = state_valid && token >= 0 && request >= 0 && request < int(d[39]) && col < int(d[40]);
                 int page = valid ? source[int64_t(request) * d[41] + col] : 0;
-                host = valid && page > 0 ? page * int(d[42]) + token % int(d[42]) : -1;
+                const int64_t host_row = int64_t(page) * int(d[42]) + token % int(d[42]);
+                const bool bad_source = valid && page > 0 &&
+                    (host_row > INT32_MAX || host_row >= int64_t(d[35]));
+                host = valid && page > 0 && !bad_source ? int(host_row) : -1;
+                mapping_invalid |= bad_source;
                 if (resident) {
                     col = token >= 0 ? token / int(d[46]) : -1;
                     valid = state_valid && token >= 0 && state < int(d[43]) && col < int(d[44]);
                     page = valid ? resident[int64_t(state) * d[45] + col] : int(d[47]);
-                    device = valid && page >= 0 && page != int(d[47]) ? page * int(d[46]) + token % int(d[46]) : -1;
+                    const int64_t device_row = int64_t(page) * int(d[46]) + token % int(d[46]);
+                    const bool bad_device = valid && page >= 0 && page != int(d[47]) && device_row > INT32_MAX;
+                    device = valid && page >= 0 && page != int(d[47]) && !bad_device ? int(device_row) : -1;
+                    mapping_invalid |= bad_device || (device >= 0 && attention_row<kQualified>(d, device, false) < 0);
                 }
             }
             if (!state_valid || host < 0 || int64_t(host) >= int64_t(d[35])) host = -1;
             if (!state_valid) device = -1;
             int64_t index = int64_t(row) * topk + i;
             output[index] = device;
-            if (resolved) resolved[index] = host;
+            if (resolved) resolved[int64_t(row) * resolved_stride + i] = host;
             store_miss(d, index, 0);
             valid_count += device >= 0 || host >= 0;
             if (device < 0 && host >= 0) {
@@ -308,6 +491,7 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
 
             }
         }
+        if (mapping_invalid) asc_atomic_or(sums + kError, 2);
         if (counts && !compact) {
             prefix(valid_count, sums, tid);
             if (tid == 0) counts[int64_t(row) * d[52]] = sums[kTotal];
@@ -317,11 +501,19 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     prefix(cold_references, sums, tid);
     int total_references = sums[kTotal];
     asc_syncthreads();
+    if (sums[kError] & 2) {
+        fail_mapping_rows(d, first, end, topk, resolved_stride);
+        return;
+    }
     if (!state_valid || total_references == 0 || sums[kError]) {
         const bool failed = sums[kError] != 0;
         if (compact) asc_syncthreads();
         for (int row = first; row < end; ++row) {
             if (tid == 0 && swap_counts) swap_counts[row] = 0;
+            if constexpr (kOverlap) {
+                for (int i = tid; i < topk; i += kThreads) resolved[int64_t(row) * resolved_stride + i] = -1;
+                clear_overlap_bitmap(resolved, row, topk, resolved_stride);
+            }
             if (compact) {
                 compact_attention<kQualified>(d, scratch, row);
             } else for (int i = tid; i < topk; i += kThreads) {
@@ -344,7 +536,7 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     for (int row = first; row < end; ++row) {
         for (int i = tid; i < topk; i += kThreads) {
             const int64_t index = int64_t(row) * topk + i;
-            const int host = resolved[index];
+            const int host = resolved[int64_t(row) * resolved_stride + i];
             if (output[index] < 0 && host >= 0) {
                 int h = hash_slot(host, hash_size);
                 bool inserted = false;
@@ -372,6 +564,10 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
         if (compact) asc_syncthreads();
         for (int row = first; row < end; ++row) {
             if (tid == 0 && swap_counts) swap_counts[row] = 0;
+            if constexpr (kOverlap) {
+                for (int i = tid; i < topk; i += kThreads) resolved[int64_t(row) * resolved_stride + i] = -1;
+                clear_overlap_bitmap(resolved, row, topk, resolved_stride);
+            }
             if (compact) {
                 compact_attention<kQualified>(d, scratch, row);
             } else for (int i = tid; i < topk; i += kThreads) {
@@ -443,9 +639,11 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
         for (int row = first; row < end; ++row) {
             if (tid == 0 && swap_counts) swap_counts[row] = 0;
             if (compact && tid == 0 && counts) counts[int64_t(row) * d[52]] = 0;
+            if constexpr (kOverlap) clear_overlap_bitmap(resolved, row, topk, resolved_stride);
             for (int i = tid; i < topk; i += kThreads) {
                 output[int64_t(row) * topk + i] = -1;
                 if (attention) attention[int64_t(row) * d[50] + i] = -1;
+                if constexpr (kOverlap) resolved[int64_t(row) * resolved_stride + i] = -1;
             }
         }
         return;
@@ -458,7 +656,8 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
             int position = base + tid;
             bool active = position < positions;
             int row = first + position / topk, col = position % topk;
-            int host = active && output[int64_t(row) * topk + col] < 0 ? resolved[int64_t(row) * topk + col] : -1;
+            int host = active && output[int64_t(row) * topk + col] < 0 ?
+                resolved[int64_t(row) * resolved_stride + col] : -1;
             int h = host >= 0 ? lookup(keys, host, hash_size) : -1;
             uint32_t mask = asc_ballot(int(h >= 0 && values[h] == position));
             if ((tid & 31) == 0 && active) {
@@ -481,13 +680,17 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
             if (mask & bit) {
                 int rank = offsets[position >> 5] + __popc(mask & (bit - 1));
                 int row = first + position / topk, col = position % topk;
-                int host = resolved[int64_t(row) * topk + col];
+                const int64_t plan_index = int64_t(row) * resolved_stride + col;
+                int host = resolved[plan_index];
                 int h = lookup(keys, host, hash_size);
                 int slot = temp[hot - 1 - rank];
                 int block = table[int64_t(request) * d[49] + slot / int(d[48])];
                 int physical = block * int(d[48]) + slot % int(d[48]);
                 values[h] = kMiss | slot;
                 dgi[int64_t(state) * hot + slot] = host;
+                // The temporary negative ID marks the one reference which
+                // owns writeback. Duplicate references later read Host only.
+                if constexpr (kOverlap) resolved[plan_index] = -2 - host;
                 if (swap_host) swap_host[int64_t(first) * topk + rank] = host;
                 if (swap_device) swap_device[int64_t(first) * topk + rank] = physical;
                 store_miss(d, int64_t(row) * topk + col, 1);
@@ -500,7 +703,8 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
         int position = base + tid;
         bool active = position < (end - first) * topk;
         int row = first + position / topk, col = position % topk;
-        int host = active && output[int64_t(row) * topk + col] < 0 ? resolved[int64_t(row) * topk + col] : -1;
+        const int64_t plan_index = int64_t(row) * resolved_stride + col;
+        int host = active && output[int64_t(row) * topk + col] < 0 ? resolved[plan_index] : -1;
         int h = host >= 0 ? lookup(keys, host, hash_size) : -1;
         bool miss = h >= 0 && values[h] == position;
         int rank = prefix(miss, sums, tid) - 1 + consumed;
@@ -511,6 +715,7 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
             int physical = block * int(d[48]) + slot % int(d[48]);
             values[h] = kMiss | slot;
             dgi[int64_t(state) * hot + slot] = host;
+            if constexpr (kOverlap) resolved[plan_index] = -2 - host;
             if (swap_host) swap_host[int64_t(first) * topk + rank] = host;
             if (swap_device) swap_device[int64_t(first) * topk + rank] = physical;
             store_miss(d, int64_t(row) * topk + col, 1);
@@ -535,13 +740,22 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
         for (int i = tid; i < topk; i += kThreads) {
             int64_t index = int64_t(row) * topk + i;
             int physical = output[index];
-            int host = resolved[index];
+            const int64_t plan_index = int64_t(row) * resolved_stride + i;
+            const int reference = resolved[plan_index];
+            const bool writer = kOverlap && reference < -1;
+            const int host = writer ? -2 - reference : reference;
+            int plan = -1;
             if (physical < 0 && host >= 0) {
                 int h = lookup(keys, host, hash_size);
-                int slot = values[h] & kSlotMask;
+                const int entry = values[h];
+                int slot = entry & kSlotMask;
                 int block = table[int64_t(request) * d[49] + slot / int(d[48])];
                 physical = block * int(d[48]) + slot % int(d[48]);
+                if constexpr (kOverlap) {
+                    if (entry >= 0 && (entry & kMiss)) plan = writer ? host : -2 - host;
+                }
             }
+            if constexpr (kOverlap) resolved[plan_index] = plan;
             output[index] = physical;
             if (attention) {
                 const int mapped = compact ? attention_row<kQualified>(d, physical) :
@@ -556,9 +770,22 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
         asc_syncthreads();
         if (sums[kError]) {
             asc_syncthreads();
-            for (int row = first; row < end; ++row) compact_attention<kQualified>(d, scratch, row, true);
+            for (int row = first; row < end; ++row) compact_attention<kQualified, kOverlap>(d, scratch, row, true);
         } else if (tid == 0 && counts) {
             for (int row = first; row < end; ++row) counts[int64_t(row) * d[52]] = topk;
+        }
+    }
+    if constexpr (kOverlap) {
+        if (resolved_stride > topk) {
+            for (int row = first; row < end; ++row) {
+                if (total_misses == 0) {
+                    clear_overlap_bitmap(resolved, row, topk, resolved_stride);
+                } else {
+                    // Compaction and the no-compaction case both reach a
+                    // block barrier before these reads of the final plan.
+                    publish_overlap_bitmap(resolved + int64_t(row) * resolved_stride, topk);
+                }
+            }
         }
     }
     if (tid == 0 && stats) {

@@ -4,6 +4,18 @@
 #include <cstdint>
 
 namespace vllm_ascend::hisparse {
+// One bit per 32 compact attention positions. Two words cover TopK=2048;
+// eight words keep every plan row aligned for the attention kernel.
+inline constexpr int32_t kOverlapBitmapMode = 2;
+inline constexpr int32_t kOverlapBitmapSuffix = 8;
+inline constexpr int32_t kOverlapBitmapRowsPerBit = 32;
+inline constexpr int32_t kOverlapBitmapMaxTopK = 64 * kOverlapBitmapRowsPerBit;
+
+constexpr bool is_overlap_bitmap_width(int64_t topk, int64_t width) {
+    return topk > 0 && topk <= kOverlapBitmapMaxTopK && topk % kOverlapBitmapSuffix == 0 &&
+           width == topk + kOverlapBitmapSuffix;
+}
+
 // SIMT kernels must reserve DCache space out of the UB capacity reported by
 // GetCoreMemSize before declaring local memory via SetLocalMemorySize (the
 // same pattern as k2q_csr / scatter_nd_update_sk on this target).
@@ -12,6 +24,13 @@ inline constexpr uint64_t kResolverDcacheReserveBytes = 32 * 1024;
 // DCache reservation. Used only where the platform API is unavailable.
 inline constexpr uint64_t kResolverMaxSimtUbBytes = 256 * 1024 - kResolverDcacheReserveBytes;
 inline constexpr uint64_t kResolverDescriptorBytes = 512;
+
+inline constexpr int32_t kResidentOnlyTopK = 2048;
+inline constexpr int32_t kResidentOnlyHotSlots = 14336;
+inline constexpr int32_t kResidentOnlyBlockSize = 128;
+// One row of values, two warp tables and the prefix scratch for compaction.
+inline constexpr uint64_t kResidentOnlyUbBytes = kResolverDescriptorBytes +
+    (kResidentOnlyTopK + 2 * ((kResidentOnlyTopK + 31) / 32) + 64) * sizeof(int32_t);
 
 inline constexpr uint64_t resolver_simt_ub_budget(uint64_t platform_ub_bytes) {
     return platform_ub_bytes > kResolverDcacheReserveBytes ?

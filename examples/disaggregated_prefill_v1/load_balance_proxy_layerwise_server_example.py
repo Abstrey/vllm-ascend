@@ -333,14 +333,27 @@ class LayerwiseScheduler:
             worker_loads = self.worker_loads.get(worker_token)
             if worker_loads is None:
                 raise RuntimeError("Worker incarnation is no longer active")
-            heap = self._heaps[role]
-            while heap:
-                _, _, seq, key = heapq.heappop(heap)
+            if role is ServerRole.DECODE:
+                keys = tuple(self._servers[role])
+                if not keys:
+                    raise RuntimeError("No available decode servers")
+                idx = getattr(self, "_decode_rr", 0) % len(keys)
+                # Retain RR unless the next assignment would cross 8 x 6 rows.
+                if self._servers[role][keys[idx]].active_tokens >= 8:
+                    idx = min(((idx+i) % len(keys) for i in range(len(keys))),
+                              key=lambda i: self._servers[role][keys[i]].active_tokens)
+                key = keys[idx]
+                self._decode_rr = (idx + 1) % len(keys)
                 server = self._servers[role][key]
-                if seq == server.heap_seq:
-                    break
             else:
-                raise RuntimeError(f"No available {role.value} servers")
+                heap = self._heaps[role]
+                while heap:
+                    _, _, seq, key = heapq.heappop(heap)
+                    server = self._servers[role][key]
+                    if seq == server.heap_seq:
+                        break
+                else:
+                    raise RuntimeError(f"No available {role.value} servers")
             server.active_tokens += load
             if role is ServerRole.PREFILL:
                 server.active_kv_cache += load
@@ -479,7 +492,7 @@ class ProxyState:
         return input_score
 
     def calculate_decode_scores(self, request_length: int) -> float:
-        return request_length
+        return 1  # Reserve one outstanding request per Decode selection.
 
 
 proxy_state = None
@@ -707,6 +720,93 @@ def get_api_request_ids(api, req_id, req_data):
     return [get_api_request_id(api, req_id, prompt_idx) for prompt_idx in range(prompt_count)]
 
 
+# Local single-worker admission experiment. A digest affects timing only.
+# It never grants a KV hit or serves data. The engine still checks its own hashes.
+import hashlib
+
+class PrefixGate:
+    def __init__(self):
+        self.groups = {}
+        # Scheduling hint only. No KV data or cache hit decisions here.
+        self.recent = {}
+        self.skipped = 0
+        self.leaders = self.waits = self.bypass = self.expired = self.signals = 0
+        self.wait_sec = 0.0
+
+    @staticmethod
+    def key(decoder, data):
+        msgs = data.get('messages')
+        if not isinstance(msgs, list) or not msgs or not isinstance(msgs[0], dict):
+            return None
+        text = msgs[0].get('content')
+        if not isinstance(text, str) or len(text) < 8192:
+            return None
+        # No retained text, namespace, model name or user ID. A false match
+        # only delays dispatch. This test proxy is dedicated to one client.
+        ident = json.dumps([data.get('model'), data.get('cache_salt'), msgs[0].get('role'), text[:4096]], ensure_ascii=True)
+        return (decoder, hashlib.sha256(ident.encode()).digest())
+
+    async def enter(self, key, timeout=60.0):
+        if key is None:
+            self.bypass += 1
+            return None
+        q = self.groups.get(key)
+        if not q:
+            if self.recent.get(key, 0) > time.monotonic():
+                self.skipped += 1
+                return None
+            self.leaders += 1
+            ev = asyncio.Event()
+            self.groups[key] = {ev: None}
+            return ev
+        ev = asyncio.Event()
+        turn = asyncio.Event()
+        q[ev] = turn
+        self.waits += 1
+        start = time.monotonic()
+        try:
+            await asyncio.wait_for(turn.wait(), timeout)
+            return ev
+        except asyncio.TimeoutError:
+            self.expired += 1
+            self.leave(key, ev)
+            return None
+        except BaseException:
+            self.leave(key, ev)
+            raise
+        finally:
+            self.wait_sec += time.monotonic() - start
+
+    def ready(self, key, ev):
+        q = self.groups.get(key)
+        if ev is not None and q and next(iter(q)) is ev and not ev.is_set():
+            self.recent.pop(key, None)
+            if len(self.recent) >= 512:
+                self.recent.pop(next(iter(self.recent)))
+            self.recent[key] = time.monotonic() + 600
+            self.signals += 1
+            self.leave(key, ev)
+
+    def leave(self, key, ev):
+        q = self.groups.get(key)
+        if ev is None or not q or ev not in q:
+            return
+        head = next(iter(q)) is ev
+        del q[ev]
+        ev.set()
+        if not q:
+            del self.groups[key]
+        elif head:
+            next(iter(q.values())).set()
+
+    def stats(self):
+        return dict(inflight=sum(map(len,self.groups.values())), skipped=self.skipped, recent=len(self.recent), leaders=self.leaders, followers=self.waits, bypass=self.bypass,
+                    timeouts=self.expired, first_choice=self.signals,
+                    follower_sec=round(self.wait_sec, 4), active=len(self.groups))
+
+prefix_gate = PrefixGate()
+
+
 async def _handle_completions(api: str, request: Request):
     try:
         req_data = await request.json()
@@ -759,7 +859,10 @@ async def _handle_completions(api: str, request: Request):
             # a frame with choices ever arrived are tracked per decoder attempt.
             received_document = False
             final_document = None
+            group = leader = None
             try:
+                group = prefix_gate.key(decoder_idx, req_data)
+                leader = await prefix_gate.enter(group)
                 while retry:
                     retry = False
                     # Each decoder attempt emits a self-contained stream, so the
@@ -798,6 +901,8 @@ async def _handle_completions(api: str, request: Request):
                                     continue
                                 yield chunk
                                 continue
+                            if leader is not None and not leader.is_set():
+                                prefix_gate.ready(group, leader)
                             if not stream_flag:
                                 received_document = True
 
@@ -900,6 +1005,7 @@ async def _handle_completions(api: str, request: Request):
                     # an empty 200 when the response never started, so surface it.
                     raise
             finally:
+                prefix_gate.leave(group, leader)
                 # After streaming done, release tokens
                 logger.debug(
                     "Release decoder=%s request_id=%s retry_count=%d",
@@ -957,6 +1063,7 @@ async def healthcheck():
         "status": "ok",
         "prefill_instances": len(proxy_state.prefillers),
         "decode_instances": len(proxy_state.decoders),
+        "prefix_gate": prefix_gate.stats(),
     }
 
 

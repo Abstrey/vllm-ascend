@@ -40,6 +40,8 @@ public:
         Attr("attentionStride").AttrType(REQUIRED).Int();
         Attr("countsStride").AttrType(REQUIRED).Int();
         Attr("byteMissMask").AttrType(REQUIRED).Int();
+        Attr("emitOverlapPlan").AttrType(REQUIRED).Int();
+        Attr("residentOnly").AttrType(OPTIONAL).Bool(false);
         Output("tags").ParamType(OPTIONAL)
             .DataType({ge::DT_INT32, ge::DT_INT32, ge::DT_INT32}).Format(formats).UnknownShapeFormat(formats);
         Output("lru").ParamType(OPTIONAL)

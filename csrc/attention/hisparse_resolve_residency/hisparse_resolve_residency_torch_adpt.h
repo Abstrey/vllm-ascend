@@ -66,8 +66,11 @@ inline void resolve_residency(
     const std::optional<at::Tensor> &miss_mask, const std::optional<at::Tensor> &stats,
     int64_t host_rows, int64_t hot_block_size, int64_t source_block_size,
     int64_t resident_block_size, int64_t resident_null_block,
-    int64_t attention_block_stride, int64_t union_rows, int64_t attention_capacity)
+    int64_t attention_block_stride, int64_t union_rows, int64_t attention_capacity,
+    bool emit_overlap_plan, bool resident_only)
 {
+    TORCH_CHECK(!resident_only || !emit_overlap_plan, "HiSparse resident_only cannot emit an overlap plan");
+    TORCH_CHECK(!resident_only || logical.dim() == 2, "HiSparse resident_only requires a TopK matrix");
     const int64_t topk = logical.size(1);
     // EXEC_NPU_CMD binds arguments to non-const lvalue references, so every
     // argument must be a named local instead of a temporary.
@@ -83,6 +86,48 @@ inline void resolve_residency(
     const at::Tensor swap_counts_t = swap_counts.value_or(at::Tensor());
     const at::Tensor miss_mask_t = miss_mask.value_or(at::Tensor());
     const at::Tensor stats_t = stats.value_or(at::Tensor());
+    if (resident_only) {
+        const int64_t rows = logical.size(0);
+        const auto is_int = [&](const at::Tensor &t) {
+            return t.defined() && t.scalar_type() == at::kInt && t.device() == logical.device();
+        };
+        const auto dense_columns = [&](const at::Tensor &t) {
+            return is_int(t) && t.dim() == 2 && t.size(0) > 0 && t.size(1) > 0 &&
+                   t.stride(1) == 1 && t.stride(0) >= t.size(1);
+        };
+        const auto is_matrix = [&](const at::Tensor &t, int64_t cols) {
+            return is_int(t) && t.dim() == 2 && t.size(0) == rows && t.size(1) == cols;
+        };
+        TORCH_CHECK(!is_arch22_soc() && topk == kResidentOnlyTopK && dgi.dim() == 2 && dgi.size(0) > 0 &&
+                    dgi.size(1) == kResidentOnlyHotSlots && hot_block_size == kResidentOnlyBlockSize &&
+                    source_block_size == kResidentOnlyBlockSize && resident_block_size == kResidentOnlyBlockSize &&
+                    resident_null_block == 0 && attention_capacity > 0 && attention_capacity <= INT32_MAX &&
+                    attention_block_stride >= kResidentOnlyBlockSize && attention_block_stride <= INT32_MAX,
+                    "HiSparse resident_only requires A5, TopK=2048, hotSlots=14336, 128-row blocks, "
+                    "resident_null_block=0 and compact attention");
+        TORCH_CHECK(dense_columns(logical) && dense_columns(source_t) && dense_columns(resident_t) &&
+                    is_int(requests_t) && requests_t.dim() == 1 && requests_t.numel() == rows &&
+                    requests_t.is_contiguous() && is_int(valid_rows_t) && valid_rows_t.numel() == 1 &&
+                    (!states_t.defined() || (is_int(states_t) && states_t.dim() == 1 && states_t.numel() > 0 &&
+                                             states_t.is_contiguous())),
+                    "HiSparse resident_only requires dense TopK/table columns, request IDs and a live-row scalar");
+        TORCH_CHECK(is_matrix(output, topk) && output.is_contiguous() &&
+                    is_matrix(resolved, topk) && resolved.is_contiguous() &&
+                    is_matrix(errors, 8) && errors.is_contiguous() &&
+                    is_matrix(attention_t, topk) && dense_columns(attention_t),
+                    "HiSparse resident_only requires valid physical, resolved, error and attention outputs");
+        TORCH_CHECK(!counts_t.defined() || (is_int(counts_t) && counts_t.dim() >= 1 && counts_t.dim() <= 2 &&
+                    counts_t.size(0) == rows && counts_t.numel() == rows && counts_t.stride(0) > 0),
+                    "HiSparse resident_only requires one compact count per TopK row");
+        TORCH_CHECK(!swap_counts_t.defined() || (is_int(swap_counts_t) && swap_counts_t.dim() == 1 &&
+                    swap_counts_t.numel() == rows && swap_counts_t.is_contiguous()),
+                    "HiSparse resident_only requires contiguous swap counts");
+        TORCH_CHECK(!miss_mask_t.defined() ||
+                    (miss_mask_t.device() == logical.device() && miss_mask_t.sizes() == logical.sizes() &&
+                    miss_mask_t.is_contiguous() && (miss_mask_t.scalar_type() == at::kInt ||
+                    miss_mask_t.scalar_type() == at::kByte || miss_mask_t.scalar_type() == at::kBool)),
+                    "HiSparse resident_only requires a contiguous TopK miss mask");
+    }
     const int64_t logical_stride = logical.stride(0);
     const int64_t source_stride = source ? source->stride(0) : 0;
     const int64_t resident_stride = resident ? resident->stride(0) : 0;
@@ -90,6 +135,17 @@ inline void resolve_residency(
     const int64_t attention_stride = attention ? attention->stride(0) : topk;
     const int64_t counts_stride = counts ? counts->stride(0) : 1;
     const int64_t miss_mask_bytes = static_cast<int64_t>(miss_mask.has_value() && miss_mask->element_size() == 1);
+    const int64_t overlap_plan = static_cast<int64_t>(emit_overlap_plan);
+    if (emit_overlap_plan) {
+        const bool has_swap = swap_host_t.defined();
+        TORCH_CHECK(has_swap == swap_device_t.defined() && has_swap == swap_counts_t.defined(),
+                    "HiSparse overlap requires all three compact swap outputs together");
+        TORCH_CHECK(!is_arch22_soc() && attention_capacity > 0 && attention_t.defined() && !miss_mask_t.defined() &&
+                    resolved.is_contiguous() && resolved.scalar_type() == at::kInt &&
+                    resolved.dim() == 2 && resolved.size(0) == logical.size(0) &&
+                    (resolved.size(1) == topk || is_overlap_bitmap_width(topk, resolved.size(1))),
+                    "HiSparse overlap requires A5 compact attention and a contiguous TopK or bitmap plan");
+    }
     EXEC_NPU_CMD(
         aclnnHisparseResolveResidency,
         logical, hot_table,
@@ -101,7 +157,7 @@ inline void resolve_residency(
         logical_stride, source_stride,
         resident_stride, hot_table_stride,
         attention_stride, counts_stride,
-        miss_mask_bytes,
+        miss_mask_bytes, overlap_plan, resident_only,
         dgi, lru, output, resolved, errors,
         attention_t, counts_t,
         swap_host_t, swap_device_t,
