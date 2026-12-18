@@ -1,0 +1,10 @@
+{
+  "tag": "glm53-a5-1218",
+  "assets": {
+    "c1-1218.zip": "c6d490cd665d660ebdbc064f25ff65c07028cf66f9ab6ad7569e0353220e1c24",
+    "c1-h18-p-1218.tar": "5b052eeb3c80de00fac7c3671287a52ab4871246de3c3955589396571d812432",
+    "c1-h18-d-1218.tar": "b9db9f5ff10da03afad7da0bcd1b21657cbed4655faa998d3d8a3045d383ffd0"
+  },
+  "zip": "c1-1218.zip",
+  "root": "C1-optimized"
+}
