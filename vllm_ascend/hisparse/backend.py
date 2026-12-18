@@ -245,6 +245,16 @@ class AscendHiSparseBackend(HiSparseBackend):
     def _restore_mapped_pages(
         self, src: torch.Tensor, dst: torch.Tensor, sizes: torch.Tensor, mapping: MappedHostTensor
     ) -> None:
+        if getattr(mapping, "_a5_shared_cpu_mapping", False):
+            count = src.numel()
+            limit = self._D2H_BATCH_LIMIT
+            for start in range(0, count, limit):
+                end = min(start + limit, count)
+                torch.ops._C_ascend.swap_blocks_batch(
+                    src[start:end], dst[start:end], sizes[start:end], 0,
+                    prefer_small_async=count <= limit,
+                )
+            return
         from memfabric_hybrid import offload
 
         # Followers import a device mapping. Their CPU tensors only describe the owner's offsets.

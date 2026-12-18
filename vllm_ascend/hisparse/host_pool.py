@@ -405,3 +405,5 @@ def install() -> None:
 
     allocate.__dict__["_ascend_memfabric_host_pool"] = True
     runtime.HiSparseHostPool.allocate = allocate  # type: ignore[method-assign, assignment]
+
+from .a5_shared_host import A5SharedHostRegion as MemFabricSharedHostRegion

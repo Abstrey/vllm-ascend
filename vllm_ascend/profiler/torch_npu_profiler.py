@@ -59,6 +59,15 @@ class TorchNPUProfilerWrapper(WorkerProfiler):
             gc_detect_threshold=None,
         )
 
+        # Bounded diagnostic on one known compute worker per node.
+        from pathlib import Path
+        from types import SimpleNamespace
+        name = Path("/proc/self/cmdline").read_bytes().split(b"\x00")[0].decode()
+        selected = name in {"VLLM::Worker_PP0_PCP0_EP0", "VLLM::Worker_DP0_TP0_EP0"}
+        with Path("/work/prof-ranks.txt").open("a") as f:
+            print(name, trace_name, selected, file=f)
+        if not selected:
+            return SimpleNamespace(start=lambda: None, stop=lambda: None)
         return torch_npu.profiler.profile(
             activities=[
                 torch_npu.profiler.ProfilerActivity.CPU,
@@ -73,6 +82,7 @@ class TorchNPUProfilerWrapper(WorkerProfiler):
             on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(
                 profiler_config.torch_profiler_dir,
                 worker_name=trace_name,
+                analyse_flag=False,
             ),
         )
 

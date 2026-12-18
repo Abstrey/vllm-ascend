@@ -493,6 +493,25 @@ def select_moe_comm_method(
         # is a single fused C++ op. This covers both normal model
         # forward and _dummy_run during profile_run.
         moe_comm_type = MoECommType.ALLTOALL
+    elif get_ascend_config().enable_glm53_ep16_transport:
+        # Domain EP transport replaces the MC2 dispatch/combine ops, but it
+        # only supports decode-sized fp4 batches. Fall back to ALLGATHER
+        # beyond the static capacity instead of the flat MC2 ops, which do
+        # not initialize on single-node stacks. The bound is the static
+        # per-rank limit times TP so every DP replica - P and D alike -
+        # reaches the same decision and enters the same collectives.
+        from vllm_ascend.ops.fused_moe.ep16_dispatcher import MAX_DOMAIN_EP_LOCAL_ROWS
+
+        max_rows = MAX_DOMAIN_EP_LOCAL_ROWS * vllm_config.parallel_config.tensor_parallel_size
+        if (
+            (num_tokens is not None and num_tokens > max_rows)
+            or (is_draft_model and draft_moe_quant_type != QuantType.W4A4MXFP)
+        ):
+            moe_comm_type = MoECommType.ALLGATHER
+        else:
+            moe_comm_type = MoECommType.MC2
+    elif get_ascend_config().moe_comm_method == "allgather":
+        moe_comm_type = MoECommType.ALLGATHER
     elif moe_comm_policy is MoECommPolicy.ALLGATHER:
         moe_comm_type = MoECommType.ALLGATHER
     else:

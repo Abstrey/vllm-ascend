@@ -34,6 +34,7 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 # Registers torch.ops.vllm.ascend_sp_padding_mask_impl.
 import vllm_ascend.models.common.ops.sequence_parallel  # noqa: F401
+from vllm_ascend import utils
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.lora.fused_moe import prepare_lora_indices
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
@@ -43,6 +44,25 @@ from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_m
 
 # ForwardContext.additional_kwargs key for the per-forward MC2 mask cache.
 _MC2_RUNNER_PADDING_MASK_KEY = "ascend_mc2_runner_padding_mask"
+
+
+def _all_gather_hidden_and_router_logits(
+    dp_group, hidden_states: torch.Tensor, router_logits: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather BF16 activations and FP32 logits without converting either dtype."""
+    hidden_bits = hidden_states.contiguous().view(-1)
+    # An already contiguous slice can still be at an odd BF16 offset.
+    if hidden_bits.storage_offset() % 2:
+        hidden_bits = hidden_bits.clone()
+    hidden_words = hidden_bits.view(torch.int32)
+    logit_words = router_logits.contiguous().view(-1).view(torch.int32)
+    send = torch.cat((hidden_words, logit_words))
+    # Preserve rank-major rows. Each rank's two fields occupy adjacent ranges.
+    received = dp_group.all_gather(send, 0).reshape(-1, send.numel())
+    split = hidden_words.numel()
+    hidden = received[:, :split].contiguous().view(torch.bfloat16).view(-1, hidden_states.shape[1])
+    logits = received[:, split:].contiguous().view(torch.float32).view(-1, router_logits.shape[1])
+    return hidden, logits
 
 
 class PrepareAndFinalize(ABC):
@@ -518,9 +538,28 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
                 hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
                 router_logits = nn.functional.pad(router_logits, (0, 0, 0, pad_size))
 
-            # All-gather across DP group
-            hidden_states = self.moe_config.dp_group.all_gather(hidden_states, 0)
-            router_logits = self.moe_config.dp_group.all_gather(router_logits, 0)
+            dp_group = self.moe_config.dp_group
+            # These properties are shared by all ranks after padding. Never
+            # select different collective counts based on local strides.
+            if (
+                quant_type == QuantType.W4A4MXFP
+                and self.moe_config.tp_size == 1
+                and self.moe_config.pcp_size == 1
+                and hidden_states.dtype == torch.bfloat16
+                and router_logits.dtype == torch.float32
+                and hidden_states.ndim == router_logits.ndim == 2
+                and hidden_states.shape[0] == router_logits.shape[0] > 0
+                and hidden_states.shape[1] > 0
+                and hidden_states.shape[1] % 2 == 0
+                and router_logits.shape[1] > 0
+                and utils.get_ascend_config().enable_fused_moe_dp_allgather
+            ):
+                hidden_states, router_logits = _all_gather_hidden_and_router_logits(
+                    dp_group, hidden_states, router_logits
+                )
+            else:
+                hidden_states = dp_group.all_gather(hidden_states, 0)
+                router_logits = dp_group.all_gather(router_logits, 0)
 
         pertoken_scale = None
         if self.moe_config.pcp_size > 1:

@@ -651,6 +651,9 @@ class AscendConfig:
             "fp8_mode": "mxfp8",
             "enable_shared_expert_dp": false,
             "enable_sparse_sfa_c8": false,
+            "enable_hisparse_c8_overlap": false,
+            "enable_hisparse_c8_overlap_leader_only": false,
+            "enable_hisparse_c8_overlap_fused_followers": false,
             "enable_sparse_li_c8": false,
             "enable_sparse_li_c4": false,
             "ascend_compilation_config": {
@@ -754,6 +757,7 @@ class AscendConfig:
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
+    moe_comm_method: Literal["auto", "allgather"] = "auto"
     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
@@ -805,6 +809,10 @@ class AscendConfig:
     # the operator instead of the separate shared-expert forward. enable_fused_mc2=2
     # keeps the shared expert separate. Internal flag, not user-settable.
     megamoe_shared_expert_fusion: bool = False
+    # Opt in to four 950PR UB domains linked by same-lane PCIe exchange for
+    # GLM-5.3 grouped domain EP (any EP size that is a multiple of 4; see
+    # ep16_domain_transport.py).
+    enable_glm53_ep16_transport: bool = False
     enable_mlapo: bool = True
     # When True, keep MLAPO prefill weights on NPU instead of freeing them
     # on kv_consumer D nodes. Trades NPU memory for stability — D nodes have
@@ -814,6 +822,7 @@ class AscendConfig:
     mlapo_keep_prefill_weights: bool = False
     msmonitor_use_daemon: bool = False
     enable_transpose_kv_cache_by_block: bool = True
+    enable_fused_moe_dp_allgather: bool = False
     weight_nz_mode: int = 1
     fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
     # NPU operator timeout (ms) used by fault tolerance retry; 0 = disable.
@@ -837,6 +846,9 @@ class AscendConfig:
     scheduler_config: SchedulerConfig = dataclasses.field(default_factory=lambda: SchedulerConfig())
     # Still factory-injected: construction depends on vllm_config.
     sparse_kv_offload_config: Any = dataclasses.field(kw_only=True)
+    enable_hisparse_c8_overlap: bool = False
+    enable_hisparse_c8_overlap_leader_only: bool = False
+    enable_hisparse_c8_overlap_fused_followers: bool = False
     kvpp_config: KVPPConfig = dataclasses.field(default_factory=KVPPConfig, kw_only=True)
     expert_offload_config: ExpertOffloadConfig = dataclasses.field(default_factory=ExpertOffloadConfig)
 
@@ -864,6 +876,12 @@ class AscendConfig:
 
     @model_validator(mode="after")
     def _validate_user_input_ranges(self):
+        if self.enable_hisparse_c8_overlap_leader_only and not self.enable_hisparse_c8_overlap:
+            raise ValueError("enable_hisparse_c8_overlap_leader_only requires enable_hisparse_c8_overlap")
+        if self.enable_hisparse_c8_overlap_fused_followers and not self.enable_hisparse_c8_overlap_leader_only:
+            raise ValueError(
+                "enable_hisparse_c8_overlap_fused_followers requires enable_hisparse_c8_overlap_leader_only"
+            )
         if self.weight_nz_mode not in (0, 1, 2):
             raise ValueError(f"weight_nz_mode must be one of 0, 1, or 2; got {self.weight_nz_mode}")
         # TODO(zzzzwwjj): Currently, there are many problems with the megamoe op.
@@ -873,6 +891,14 @@ class AscendConfig:
         if self.enable_fused_mc2 in (0, 1):
             # When enable_fused_mc2=1, roll back to dispatch_ffn_combine.
             self._megamoe_supported = False
+        elif self.enable_glm53_ep16_transport:
+            # GLM-5.3 domain transport replaces MegaMoe with flat MC2 plus
+            # the UB-domain token dispatcher; the full eligibility
+            # (GlmMoeDsa on 950PR, any TP*DP multiple of 4 such as
+            # TP4xDP2=EP8 / TP4xDP4=EP16 / TP4xDP8=EP32, linear EP) is
+            # validated in derive_and_validate.
+            self._megamoe_supported = False
+            self.enable_fused_mc2 = 0
         elif self.enable_fused_mc2 in (2, 3):
             # =2: MegaMoe with the shared expert kept separate; =3: MegaMoe
             # with the shared expert fused into the operator.
@@ -955,6 +981,31 @@ class AscendConfig:
                 "switch for measuring the EPLB performance ceiling and must not be "
                 "used in production."
             )
+        if self.enable_glm53_ep16_transport and vc.model_config is not None:
+            parallel = vc.parallel_config
+            architecture = getattr(vc.model_config, "architecture", "")
+            if (
+                not is_950()
+                or architecture != "GlmMoeDsaForCausalLM"
+                # The EP group spans DP*PCP*TP ranks laid out as DP chunks of
+                # PCP*TP ranks. A PCP*TP chunk of whole UB domains is the
+                # classic shape (TP4xDP2 / TP4xDP4); chunk-1 layouts such as
+                # TP1xDP8 are also accepted as long as the whole EP group is a
+                # multiple of four, so UB domains cut across DP chunks on
+                # contiguous physical ranks.
+                or (parallel.data_parallel_size * parallel.prefill_context_parallel_size * parallel.tensor_parallel_size) % 4
+                or not parallel.enable_expert_parallel
+                or parallel.expert_placement_strategy != "linear"
+                or self.enable_fused_mc2
+                or self.get_mc2_comm_alg() == "hierarchy"
+                or self.moe_comm_method != "auto"
+                or vc.lora_config is not None
+            ):
+                raise ValueError(
+                    "GLM-5.3 grouped domain EP requires GlmMoeDsaForCausalLM on 950PR, "
+                    "an EP group size that is a multiple of 4, linear EP, "
+                    "moe_comm_method='auto', flat MC2 and no LoRA."
+                )
         self._check_mooncake_c8_kv_cache_quant(vc)
 
         # enable_shared_expert_dp = val and ep and tp>1

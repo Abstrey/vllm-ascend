@@ -13,7 +13,7 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from vllm_ascend.ops.triton.hisparse import _invalidate_recycled_groups
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
-_BLOCK_BUCKET = 8
+_BLOCK_BUCKET = 64
 _TILE = 256
 _INT32_MAX = 2**31 - 1
 _JIT_POINTER_ALIGNMENT = 16

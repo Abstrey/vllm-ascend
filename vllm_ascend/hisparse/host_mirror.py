@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 
@@ -282,19 +284,34 @@ def overlap_target_host_mirror(runner):
         from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
             _HiSparseMooncakePullConnector,
             _HiSparsePDWorker,
+            _HiSparsePushWorker,
         )
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePushConnector
 
         children = hisparse_connector._connectors
         host_children = [child for child in children if type(child) is HiSparseConnector]
-        pd_children = [child for child in children if type(child) is _HiSparseMooncakePullConnector]
+        pd_children = [
+            child for child in children if type(child) in (_HiSparseMooncakePullConnector, MooncakePushConnector)
+        ]
         if len(host_children) != 1 or len(pd_children) != 1:
             return connector
         hisparse_connector, pd_connector = host_children[0], pd_children[0]
-        if (
-            children.index(hisparse_connector) > children.index(pd_connector)
-            or type(pd_connector.connector_worker) is not _HiSparsePDWorker
-            or not pd_connector.connector_worker.kv_transfer_config.is_kv_consumer
-        ):
+        pd_worker = pd_connector.connector_worker
+        if children.index(hisparse_connector) > children.index(pd_connector):
+            return connector
+        if type(pd_connector) is MooncakePushConnector:
+            # Only this receive-only pair has no outgoing layer saves. Preserve
+            # the normal receive completion and all Host ownership barriers.
+            if (
+                os.environ.get("HISPARSE_PUSH_MIRROR_OVERLAP") != "1"
+                or len(children) != 2
+                or type(pd_worker) is not _HiSparsePushWorker
+                or pd_connector.is_producer
+                or pd_worker.kv_transfer_config.is_kv_producer
+                or not pd_worker.kv_transfer_config.is_kv_consumer
+            ):
+                return connector
+        elif type(pd_worker) is not _HiSparsePDWorker or not pd_worker.kv_transfer_config.is_kv_consumer:
             return connector
         # None replaces HiSparse's finish_forward at its original position.
         finish_order = tuple(None if child is hisparse_connector else child for child in children)
